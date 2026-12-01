@@ -1,8 +1,8 @@
 """
-Boolean Query Parser using PLY (Python Lex-Yacc)
+Boolean query parser for the simple string query syntax.
 
 This module provides a parser for boolean queries with the following features:
-- Boolean operators: AND, OR, NOT (case-sensitive, capitalized)
+- Boolean operators: AND, OR, NOT (case-sensitive, capitalized, whole words)
 - Parentheses for grouping: ( )
 - Term lists: consecutive terms treated as separate items in a list
 - Quoted strings for multi-word terms: "hello world"
@@ -10,109 +10,90 @@ This module provides a parser for boolean queries with the following features:
 - Field-qualified terms: title:fish, author:"John Doe"
 - Proper operator precedence: NOT > AND > OR
 - Relationships using -> operator
-- Numeric comparitors for field values: > >= < <= and =
+- Numeric comparitors for field values: > >= < <= == != and =
+
+The grammar, loosest binding first:
+
+    query      : expression END
+    expression : expression OR expression      (left associative)
+               | expression AND expression     (left associative)
+               | NOT expression
+               | ( expression )
+               | term_list
+    term_list  : term+
+    term       : WORD | QUOTED_STRING
+               | field_chain COLON (WORD | QUOTED_STRING)
+               | field_chain COMPARATOR (WORD | QUOTED_STRING)
+    field_chain: WORD (ARROW WORD)*
+
+It is a hand-written recursive-descent parser. It used to be built with PLY, whose
+lexer took AND, OR and NOT off the front of any word (ORANGE was OR + ANGE) and
+whose error recovery silently dropped tokens.
 
 Examples:
     Basic usage:
-        parser = BooleanQueryParser()
+        parser = QueryParser()
         ast = parser.parse('title:fish AND author:gibson')
-        result = evaluate_ast(ast, context)
 
 """
 
 # This doesn't work:
 # creator->(name:Rob AND name:Sanderson)
 
-import ply.lex as lex
-import ply.yacc as yacc
+import re
 
 from .query import LuxAPI, LuxBoolean, LuxLeaf, LuxRelationship
 
-# Token definitions
-tokens = (
-    "AND",
-    "OR",
-    "NOT",
-    "LPAREN",
-    "RPAREN",
-    "QUOTED_STRING",
-    "WORD",
-    "COLON",
-    "ARROW",
-    "COMPARATOR",
+KEYWORDS = ("AND", "OR", "NOT")
+
+# One alternative per token type, tried in order. Whitespace and any character
+# that is not part of a token are skipped, so o'brien reads as two words.
+_TOKEN_RE = re.compile(
+    r"""
+    (?P<SKIP>\s+)
+    | (?P<QUOTED_STRING>"[^"]*")
+    | (?P<ARROW>->)
+    | (?P<COMPARATOR>>=|<=|==|!=|>|<|=)
+    | (?P<COLON>:)
+    | (?P<LPAREN>\()
+    | (?P<RPAREN>\))
+    | (?P<WORD>[\w.]+)
+    | (?P<UNKNOWN>.)
+    """,
+    re.VERBOSE | re.DOTALL,
 )
 
 
-# Token rules
-def t_AND(t):
-    r"AND"
-    return t
+class QuerySyntaxError(ValueError):
+    """A string query that does not fit the grammar."""
 
 
-def t_OR(t):
-    r"OR"
-    return t
+class Token:
+    __slots__ = ("type", "value", "pos")
+
+    def __init__(self, type, value, pos):
+        self.type = type
+        self.value = value
+        self.pos = pos
+
+    def __repr__(self):
+        return f"Token({self.type}, {self.value!r}, {self.pos})"
 
 
-def t_NOT(t):
-    r"NOT"
-    return t
-
-
-def t_LPAREN(t):
-    r"\("
-    return t
-
-
-def t_RPAREN(t):
-    r"\)"
-    return t
-
-
-def t_COLON(t):
-    r":"
-    return t
-
-
-def t_QUOTED_STRING(t):
-    r'"[^"]*"'
-    # Remove the quotes from the value
-    t.value = t.value[1:-1]
-    return t
-
-
-# This should be updated when there are more characters possible in qlever
-def t_WORD(t):
-    r"[\w._0-9]+"
-    return t
-
-
-def t_ARROW(t):
-    r"->"
-    return t
-
-
-def t_COMPARATOR(t):
-    r">=|<=|==|!=|>|<|="
-    return t
-
-
-# Ignored characters (spaces and tabs)
-t_ignore = " \t"
-
-
-def t_newline(t):
-    r"\n+"
-    t.lexer.lineno += len(t.value)
-
-
-def t_error(t):
-    print(f"Illegal character '{t.value[0]}'")
-    t.lexer.skip(1)
-
-
-# Build the lexer
-lexer = lex.lex()
+def tokenize(query_string):
+    """The tokens of ``query_string``, as a list of Token."""
+    tokens = []
+    for m in _TOKEN_RE.finditer(query_string):
+        kind = m.lastgroup
+        if kind in ("SKIP", "UNKNOWN"):
+            continue
+        value = m.group()
+        if kind == "QUOTED_STRING":
+            value = value[1:-1]
+        elif kind == "WORD" and value in KEYWORDS:
+            kind = value
+        tokens.append(Token(kind, value, m.start()))
+    return tokens
 
 
 # AST Node classes
@@ -157,9 +138,9 @@ class UnaryOp(ASTNode):
 
 
 class Term(ASTNode):
-    def __init__(self, value, fields=[], comparitor=None):
+    def __init__(self, value, fields=None, comparitor=None):
         self.value = value
-        self.fields = fields
+        self.fields = fields if fields is not None else []
         self.comparitor = comparitor
 
     def __repr__(self):
@@ -256,122 +237,91 @@ class TermList(ASTNode):
         return bl
 
 
-# Grammar rules with precedence
-precedence = (
-    ("left", "OR"),
-    ("left", "AND"),
-    ("right", "NOT"),
-)
+class _Parser:
+    """Recursive descent over one query's tokens; one method per grammar rule."""
 
+    def __init__(self, query_string):
+        self.tokens = tokenize(query_string)
+        self.pos = 0
 
-def p_query(p):
-    """query : expression"""
-    p[0] = p[1]
+    def peek(self):
+        return self.tokens[self.pos].type if self.pos < len(self.tokens) else None
 
+    def take(self, *types):
+        if self.peek() not in types:
+            self.error(f"expected {' or '.join(types)}")
+        tok = self.tokens[self.pos]
+        self.pos += 1
+        return tok
 
-def p_expression_binop(p):
-    """expression : expression AND expression
-    | expression OR expression"""
-    p[0] = BinaryOp(p[1], p[2], p[3])
+    def error(self, message):
+        if self.pos < len(self.tokens):
+            tok = self.tokens[self.pos]
+            where = f"{tok.type} ({tok.value!r}) at position {tok.pos}"
+        else:
+            where = "end of query"
+        raise QuerySyntaxError(f"Syntax error at {where}: {message}")
 
+    def query(self):
+        result = self.or_expression()
+        if self.peek() is not None:
+            self.error("expected AND, OR or end of query")
+        return result
 
-def p_expression_not(p):
-    """expression : NOT expression"""
-    p[0] = UnaryOp(p[1], p[2])
+    def or_expression(self):
+        left = self.and_expression()
+        while self.peek() == "OR":
+            op = self.take("OR").value
+            left = BinaryOp(left, op, self.and_expression())
+        return left
 
+    def and_expression(self):
+        left = self.not_expression()
+        while self.peek() == "AND":
+            op = self.take("AND").value
+            left = BinaryOp(left, op, self.not_expression())
+        return left
 
-def p_expression_group(p):
-    """expression : LPAREN expression RPAREN"""
-    p[0] = p[2]
+    def not_expression(self):
+        if self.peek() == "NOT":
+            op = self.take("NOT").value
+            return UnaryOp(op, self.not_expression())
+        return self.primary()
 
+    def primary(self):
+        if self.peek() == "LPAREN":
+            self.take("LPAREN")
+            result = self.or_expression()
+            self.take("RPAREN")
+            return result
+        if self.peek() not in ("WORD", "QUOTED_STRING"):
+            self.error("expected a term, NOT or (")
+        terms = []
+        while self.peek() in ("WORD", "QUOTED_STRING"):
+            terms.append(self.term())
+        return TermList(terms)
 
-def p_expression_term_list(p):
-    """expression : term_list"""
-    p[0] = p[1]
-
-
-def p_term_list_single(p):
-    """term_list : term"""
-    if isinstance(p[1], TermList):
-        p[0] = p[1]
-    else:
-        p[0] = TermList([p[1]])
-
-
-def p_term_list_multiple(p):
-    """term_list : term_list term"""
-    if isinstance(p[1], TermList):
-        p[1].terms.append(p[2])
-        p[0] = p[1]
-    else:
-        p[0] = TermList([p[1], p[2]])
-
-
-def p_term_word(p):
-    """term : WORD"""
-    p[0] = Term(p[1])
-
-
-def p_term_quoted(p):
-    """term : QUOTED_STRING"""
-    p[0] = Term(p[1])
-
-
-def p_term_field_word(p):
-    """term : WORD COLON WORD"""
-    p[0] = Term(p[3], fields=[p[1]])
-
-
-def p_term_field_quoted(p):
-    """term : WORD COLON QUOTED_STRING"""
-    p[0] = Term(p[3], fields=[p[1]])
-
-
-def p_term_field_chain_word(p):
-    """term : field_chain COLON WORD"""
-    p[0] = Term(p[3], fields=p[1])
-
-
-def p_term_field_chain_quoted(p):
-    """term : field_chain COLON QUOTED_STRING"""
-    p[0] = Term(p[3], fields=p[1])
-
-
-def p_term_field_comp_word(p):
-    """term : field_chain COMPARATOR WORD"""
-    p[0] = Term(p[3], fields=p[1], comparitor=p[2])
-
-
-def p_term_field_comp_quoted(p):
-    """term : field_chain COMPARATOR QUOTED_STRING"""
-    p[0] = Term(p[3], fields=p[1], comparitor=p[2])
-
-
-def p_field_chain_single(p):
-    """field_chain : WORD"""
-    p[0] = [p[1]]
-
-
-def p_field_chain_multiple(p):
-    """field_chain : field_chain ARROW WORD"""
-    p[1].append(p[3])
-    p[0] = p[1]
-
-
-def p_error(p):
-    if p:
-        print(f"Syntax error at token {p.type} ('{p.value}') at line {p.lineno}")
-    else:
-        print("Syntax error at EOF")
-
-
-# Build the parser
-parser = yacc.yacc()
+    def term(self):
+        if self.peek() == "QUOTED_STRING":
+            return Term(self.take("QUOTED_STRING").value)
+        fields = [self.take("WORD").value]
+        if self.peek() not in ("ARROW", "COLON", "COMPARATOR"):
+            return Term(fields[0])
+        while self.peek() == "ARROW":
+            self.take("ARROW")
+            fields.append(self.take("WORD").value)
+        comparitor = None
+        if self.peek() == "COMPARATOR":
+            comparitor = self.take("COMPARATOR").value
+        else:
+            self.take("COLON")
+        value = self.take("WORD", "QUOTED_STRING").value
+        return Term(value, fields=fields, comparitor=comparitor)
 
 
 class QueryParser:
     """
-    A parser for boolean queries using PLY (Python Lex-Yacc).
+    A parser for boolean queries.
 
     This parser handles boolean expressions with AND, OR, NOT operators,
     parentheses for grouping, field-qualified terms, and term lists.
@@ -390,14 +340,13 @@ class QueryParser:
         ast = parser.parse('title:python author:gibson "machine learning" OR tags:scala')
     """
 
-    def __init__(self):
-        """Initialize the parser with lexer and parser instances."""
-        self.lexer = lexer
-        self.parser = parser
+    def parse_strict(self, query_string):
+        """The AST of ``query_string``; raises QuerySyntaxError if it does not parse."""
+        return _Parser(query_string).query()
 
     def make_query(self, query_string, scope=None):
         api = LuxAPI(scope)
-        result = self.parser.parse(query_string, lexer=self.lexer)
+        result = self.parse_strict(query_string)
         return result.to_luxql(api)
 
     def parse(self, query_string):
@@ -408,17 +357,16 @@ class QueryParser:
             query_string (str): The boolean query to parse
 
         Returns:
-            ASTNode or None: The root node of the AST, or None if parsing fails
+            ASTNode or None: The root node of the AST, or None if parsing fails.
+            Use parse_strict to get the reason instead.
 
         Example:
             ast = parser.parse('title:a author:b AND (content:c OR tags:d)')
             # Returns: BinaryOp with field-qualified terms
         """
         try:
-            result = self.parser.parse(query_string, lexer=self.lexer)
-            return result
-        except Exception as e:
-            print(f"Parsing error: {e}")
+            return self.parse_strict(query_string)
+        except QuerySyntaxError:
             return None
 
     def tokenize(self, query_string):
@@ -435,14 +383,7 @@ class QueryParser:
             tokens = parser.tokenize('title:a author:"John Doe" AND content:b')
             # Returns: [('WORD', 'title'), ('COLON', ':'), ('WORD', 'a'), ...]
         """
-        self.lexer.input(query_string)
-        tokens = []
-        while True:
-            tok = self.lexer.token()
-            if not tok:
-                break
-            tokens.append((tok.type, tok.value))
-        return tokens
+        return [(tok.type, tok.value) for tok in tokenize(query_string)]
 
 
 def print_ast(node, indent=0):
@@ -523,10 +464,8 @@ if __name__ == "__main__":
 
     for query in test_queries:
         print(f"\nParsing query: {query}")
-        # print("Tokens:", parser.tokenize(query))
-
-        ast = parser.parse(query)
-        if ast:
-            print("AST:")
-            print_ast(ast)
+        try:
+            print_ast(parser.parse_strict(query))
+        except QuerySyntaxError as e:
+            print(e)
         print("-" * 50)

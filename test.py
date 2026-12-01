@@ -174,6 +174,77 @@ class TestLuxQL(unittest.TestCase):
         self.assertRaises(ValueError, LuxRelationship, "name")
 
 
+class TestQueryParser(unittest.TestCase):
+    def setUp(self):
+        from luxql.string_parser import QueryParser
+
+        self.parser = QueryParser()
+
+    def js(self, q):
+        return self.parser.parse_strict(q).to_json()
+
+    def test_terms_and_fields(self):
+        self.assertEqual(self.js("fish"), {"AND": [{"text": "fish"}]})
+        self.assertEqual(
+            self.js('title:"science fiction" chips'),
+            {"AND": [{"title": "science fiction"}, {"text": "chips"}]},
+        )
+        self.assertEqual(
+            self.js("creator->name:Rob"), {"AND": [{"creator": {"name": "Rob"}}]}
+        )
+        self.assertEqual(
+            self.js("date>=1800"), {"AND": [{"date": "1800", "_comp": ">="}]}
+        )
+
+    def test_precedence(self):
+        # NOT > AND > OR, both binary operators left associative
+        self.assertEqual(
+            self.js("a AND b OR c"),
+            {"OR": [{"AND": [{"AND": [{"text": "a"}]}, {"AND": [{"text": "b"}]}]},
+                    {"AND": [{"text": "c"}]}]},
+        )
+        self.assertEqual(
+            self.js("NOT a AND b"),
+            {"AND": [{"NOT": [{"AND": [{"text": "a"}]}]}, {"AND": [{"text": "b"}]}]},
+        )
+        self.assertEqual(
+            self.js("a OR b OR c"),
+            {"OR": [{"OR": [{"AND": [{"text": "a"}]}, {"AND": [{"text": "b"}]}]},
+                    {"AND": [{"text": "c"}]}]},
+        )
+        # a term list binds tighter than any operator
+        self.assertEqual(
+            self.js("NOT a b"), {"NOT": [{"AND": [{"text": "a"}, {"text": "b"}]}]}
+        )
+
+    def test_keywords_are_whole_words(self):
+        self.assertEqual(self.js("ORANGE"), {"AND": [{"text": "ORANGE"}]})
+        self.assertEqual(
+            self.js("ANDY warhol"), {"AND": [{"text": "ANDY"}, {"text": "warhol"}]}
+        )
+        self.assertEqual(
+            self.js("NOTRE dame"), {"AND": [{"text": "NOTRE"}, {"text": "dame"}]}
+        )
+        self.assertEqual(self.js("and or not"),
+                         {"AND": [{"text": "and"}, {"text": "or"}, {"text": "not"}]})
+
+    def test_unknown_characters_separate_words(self):
+        self.assertEqual(self.js("o'brien"), {"AND": [{"text": "o"}, {"text": "brien"}]})
+
+    def test_syntax_errors(self):
+        from luxql.string_parser import QuerySyntaxError
+
+        for q in ["", "a AND", "AND a", "(a", "a)", "(a OR b) c", "title:x->y", "x:", "a->b"]:
+            with self.subTest(q=q):
+                self.assertRaises(QuerySyntaxError, self.parser.parse_strict, q)
+                self.assertIsNone(self.parser.parse(q))
+
+    def test_syntax_error_is_value_error(self):
+        from luxql.string_parser import QuerySyntaxError
+
+        self.assertTrue(issubclass(QuerySyntaxError, ValueError))
+
+
 # api = LuxAPI('item')
 # bl = LuxBoolean('AND')
 # carries= LuxRelationship("carries")
